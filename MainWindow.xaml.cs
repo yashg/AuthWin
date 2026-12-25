@@ -8,6 +8,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -40,17 +41,23 @@ namespace AuthWin
     {
         ObservableCollection<Account> accounts = new ObservableCollection<Account>();
         DispatcherTimer timer = new DispatcherTimer();
-        DispatcherTimer timer2 = new DispatcherTimer();
+        DispatcherTimer copiedTimer = new DispatcherTimer();
         DispatcherTimer secretCopiedTimer = new DispatcherTimer();
         VaultSession vaultSession;
         System.Drawing.Bitmap qrCodeImage;
         bool EditMode = false;
-        int EditIndex = -1;
+        Account editAccount;
+        Account copiedAccount;
+        Account dragAccount;
+        Point dragStart;
+        int dropIndex = -1;
+        const string DragFormat = "AuthWin.Reorder";
         string AccounsFile = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) + "\\AuthWin\\accounts.json";
 
         public MainWindow()
         {
             InitializeComponent();
+            lblVersion.Text = "Version " + GetType().Assembly.GetName().Version.ToString(2);
             secretCopiedTimer.Interval = TimeSpan.FromSeconds(2);
             secretCopiedTimer.Tick += secretCopiedTimer_Tick;
         }
@@ -88,17 +95,21 @@ namespace AuthWin
                 GenerateCode(acc);
             }
             lbCodes.ItemsSource = accounts;
+            CollectionViewSource.GetDefaultView(accounts).Filter = MatchesSearch;
+            txtSearch.Focus();
             timer.Tick += timer_Tick;
-            timer.Interval = new TimeSpan(0, 0, 1);
+            timer.Interval = TimeSpan.FromMilliseconds(500);
             timer.Start();
 
-            timer2.Tick += timer2_Tick;
-            timer2.Interval = new TimeSpan(0, 0, 3);
+            copiedTimer.Tick += copiedTimer_Tick;
+            copiedTimer.Interval = new TimeSpan(0, 0, 2);
         }
 
         private void btnAdd_Click(object sender, RoutedEventArgs e)
         {
-            lbCodes.Visibility = Visibility.Collapsed;
+            txtSearch.Clear();
+            ClearEntryErrors();
+            pnlAccounts.Visibility = Visibility.Collapsed;
             pnlBottom.Visibility = Visibility.Collapsed;
             grdAdd.Visibility = Visibility.Visible;
             grdAddButtons.Visibility = Visibility.Visible;
@@ -118,7 +129,7 @@ namespace AuthWin
 
         private void btnBack_Click(object sender, RoutedEventArgs e)
         {
-            lbCodes.Visibility = Visibility.Visible;
+            pnlAccounts.Visibility = Visibility.Visible;
             pnlBottom.Visibility = Visibility.Visible;
             grdAdd.Visibility = Visibility.Collapsed;
             grdManual.Visibility = Visibility.Collapsed;
@@ -159,6 +170,7 @@ namespace AuthWin
         {
             bool OK = true;
             Account account = new Account();
+            ClearEntryErrors();
 
             if (string.IsNullOrEmpty(txtName.Text))
             {
@@ -191,8 +203,17 @@ namespace AuthWin
             }
             else
             {
-                account.Secret = txtSecret.Text.Trim().Replace(" ","");
-                txtSecret.Background = null;
+                account.Secret = Regex.Replace(txtSecret.Text, @"[\s-]", "");
+                if (IsValidSecret(account.Secret))
+                {
+                    txtSecret.Background = null;
+                }
+                else
+                {
+                    txtSecret.Background = Brushes.LightCoral;
+                    lblSecretError.Visibility = Visibility.Visible;
+                    OK = false;
+                }
             }
 
             if (grdAdvance.Visibility == Visibility.Visible)
@@ -201,12 +222,18 @@ namespace AuthWin
                 {
                     txtDuration.Text = "30";
                 }
-                if (!IsNum(txtLength.Text))
-                {
-                    txtLength.Text = "6";
-                }
                 account.Duration = Int32.Parse(txtDuration.Text);
-                account.Length = Int32.Parse(txtLength.Text);
+                int length;
+                if (int.TryParse(txtLength.Text, out length) && length >= 6 && length <= 8)
+                {
+                    account.Length = length;
+                }
+                else
+                {
+                    txtLength.Background = Brushes.LightCoral;
+                    lblLengthError.Visibility = Visibility.Visible;
+                    OK = false;
+                }
                 account.HashAlgo = (Account.Hash)Enum.ToObject(typeof(Account.Hash), cmbAlgo.SelectedIndex);
             }
             else
@@ -218,10 +245,7 @@ namespace AuthWin
 
             if (OK)
             {
-                GenerateCode(account);
-                account.Id = accounts.Count;
-                accounts.Add(account);
-                WriteJson();
+                if (!AddAndSave(new List<Account> { account })) return;
 
                 txtName.Text = "";
                 txtIssuer.Text = "";
@@ -229,10 +253,31 @@ namespace AuthWin
                 txtDuration.Text = "30";
                 cmbAlgo.SelectedIndex = 0;
                 txtLength.Text = "6";
-                lbCodes.Visibility = Visibility.Visible;
+                pnlAccounts.Visibility = Visibility.Visible;
                 pnlBottom.Visibility = Visibility.Visible;
                 grdAdd.Visibility = Visibility.Collapsed;
                 grdManual.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void ClearEntryErrors()
+        {
+            txtName.Background = null;
+            txtSecret.Background = null;
+            txtLength.Background = null;
+            lblSecretError.Visibility = Visibility.Collapsed;
+            lblLengthError.Visibility = Visibility.Collapsed;
+        }
+
+        private static bool IsValidSecret(string secret)
+        {
+            try
+            {
+                return !string.IsNullOrEmpty(secret) && Base32Encoding.ToBytes(secret).Length > 0;
+            }
+            catch (ArgumentException)
+            {
+                return false;
             }
         }
 
@@ -262,27 +307,21 @@ namespace AuthWin
         private string GetUri(Account acc)
         {
             string Uri = new OtpUri(OtpType.Totp, acc.Secret, acc.Name, acc.Issuer, (OtpHashMode)Enum.ToObject(typeof(OtpHashMode), acc.HashAlgo), acc.Length, acc.Duration).ToString();
-            Uri = Uri.Replace("&algorithm=SHA1", "").Replace("&digits=6", "").Replace("&period=30", "");
-            return Uri;
+            // Leave out default values, matching each one in full so that period=300 is kept.
+            return Regex.Replace(Uri, "&(algorithm=SHA1|digits=6|period=30)(?=&|$)", "");
         }
 
         private void timer_Tick(object sender, EventArgs e)
         {
-            foreach (Account acc in accounts)
-            {
-                if (acc.Seconds > 1)
-                    acc.Seconds--;
-                else
-                    GenerateCode(acc);
-            }
+            // Always work from the clock, so codes are right after sleep or a delayed tick.
+            foreach (Account acc in accounts) GenerateCode(acc);
         }
 
-        private void timer2_Tick(object sender, EventArgs e)
+        private void copiedTimer_Tick(object sender, EventArgs e)
         {
-            lblCopy.Content = "Click on a code to copy";
-            lblCopy.Foreground = Brushes.Gray;
-            lblCopy.Background = null;
-            timer2.Stop();
+            copiedTimer.Stop();
+            if (copiedAccount != null) copiedAccount.Copied = false;
+            copiedAccount = null;
         }
 
         private void WriteJson()
@@ -290,6 +329,31 @@ namespace AuthWin
             var opt = new JsonSerializerOptions() { WriteIndented = true };
             string jsonString = JsonSerializer.Serialize(accounts, opt);
             VaultSession.Save(AccounsFile, vaultSession, jsonString);
+        }
+
+        // Shows an error instead of throwing. The caller undoes its change when this returns false.
+        private bool TrySave()
+        {
+            try
+            {
+                WriteJson();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Could not save your accounts. The change was not made.\n\n" + ex.Message,
+                    "AuthWin", MessageBoxButton.OK, MessageBoxImage.Error);
+                return false;
+            }
+        }
+
+        private bool AddAndSave(List<Account> added)
+        {
+            foreach (Account acc in added) GenerateCode(acc);
+            foreach (Account acc in added) accounts.Add(acc);
+            if (TrySave()) return true;
+            foreach (Account acc in added) accounts.Remove(acc);
+            return false;
         }
 
         private bool InitializeVault()
@@ -388,29 +452,264 @@ namespace AuthWin
                 vaultSession = session;
             }
 
-            for (int i = 0; i < accounts.Count; i++) accounts[i].Id = i;
             return true;
         }
 
-        private void lbCodes_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private bool IsSearching => txtSearch.Text.Length > 0;
+
+        private bool MatchesSearch(object item)
         {
-            if (lbCodes.SelectedIndex > -1)
+            var acc = (Account)item;
+            string text = acc.Name + " " + acc.Issuer;
+            return txtSearch.Text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
+                .All(term => text.IndexOf(term, StringComparison.CurrentCultureIgnoreCase) >= 0);
+        }
+
+        private void txtSearch_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            CollectionViewSource.GetDefaultView(accounts).Refresh();
+            lblNoMatches.Visibility = IsSearching && lbCodes.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void btnClearSearch_Click(object sender, RoutedEventArgs e)
+        {
+            txtSearch.Clear();
+            txtSearch.Focus();
+        }
+
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (pnlAccounts.Visibility != Visibility.Visible) return;
+
+            if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
             {
-                Clipboard.SetText(accounts[lbCodes.SelectedIndex].Totp.Replace(" ", ""));
-                lblCopy.Content = "Code copied to clipboard";
-                lblCopy.Foreground = Brushes.Blue;
-                lblCopy.Background = Brushes.Yellow;
-                timer2.Stop();
-                timer2.Start();
-                lbCodes.SelectedIndex = -1;
+                txtSearch.Focus();
+                txtSearch.SelectAll();
+                e.Handled = true;
             }
+            else if (e.Key == Key.Escape)
+            {
+                if (IsSearching) txtSearch.Clear();
+                else lbCodes.SelectedItem = null;
+            }
+        }
+
+        private void txtSearch_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter)
+            {
+                var acc = lbCodes.SelectedItem as Account;
+                if (acc == null && IsSearching) acc = lbCodes.Items.Cast<Account>().FirstOrDefault();
+                if (acc != null) CopyCode(acc);
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Down && lbCodes.Items.Count > 0)
+            {
+                if (lbCodes.SelectedItem == null) lbCodes.SelectedIndex = 0;
+                FocusAccount((Account)lbCodes.SelectedItem);
+                e.Handled = true;
+            }
+        }
+
+        private void lbCodes_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            // A collapsed row keeps the keyboard focus, so prefer it over the selection.
+            var acc = (Keyboard.FocusedElement as ListBoxItem)?.DataContext as Account ?? lbCodes.SelectedItem as Account;
+            if (acc == null) return;
+
+            if (e.Key == Key.Enter)
+            {
+                CopyCode(acc);
+                e.Handled = true;
+            }
+            else if (Keyboard.Modifiers == ModifierKeys.Alt && (e.SystemKey == Key.Up || e.SystemKey == Key.Down))
+            {
+                if (!IsSearching)
+                {
+                    MoveAccount(acc, accounts.IndexOf(acc) + (e.SystemKey == Key.Up ? -1 : 1));
+                    FocusAccount(acc);
+                }
+                e.Handled = true;
+            }
+        }
+
+        private void FocusAccount(Account acc)
+        {
+            lbCodes.ScrollIntoView(acc);
+            lbCodes.UpdateLayout();
+            (lbCodes.ItemContainerGenerator.ContainerFromItem(acc) as ListBoxItem)?.Focus();
+        }
+
+        private void AccountRow_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            var row = (ListBoxItem)sender;
+            // Let the buttons, icons and drag handle deal with their own clicks.
+            for (var d = e.OriginalSource as DependencyObject; d != null && d != row;
+                d = d is Visual ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d))
+            {
+                if (d is Button || d is Image || (d as FrameworkElement)?.Name == "dragHandle") return;
+            }
+
+            // Treat a double click as one click so the row does not open and close again.
+            if (e.ClickCount > 1)
+            {
+                e.Handled = true;
+            }
+            else if (row.IsSelected)
+            {
+                lbCodes.SelectedItem = null;
+                e.Handled = true;
+            }
+        }
+
+        private void btnCopyCode_Click(object sender, RoutedEventArgs e)
+        {
+            CopyCode((Account)((FrameworkElement)sender).DataContext);
+        }
+
+        private void CopyCode(Account acc)
+        {
+            try
+            {
+                GenerateCode(acc);
+                Clipboard.SetText(acc.Totp.Replace(" ", ""));
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                MessageBox.Show("Could not copy the code because another program is using the clipboard. Please try again.",
+                    "AuthWin", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (copiedAccount != null) copiedAccount.Copied = false;
+            copiedAccount = acc;
+            acc.Copied = true;
+            copiedTimer.Stop();
+            copiedTimer.Start();
+        }
+
+        private void MoveAccount(Account acc, int newIndex)
+        {
+            int oldIndex = accounts.IndexOf(acc);
+            if (oldIndex < 0 || newIndex < 0 || newIndex >= accounts.Count || newIndex == oldIndex) return;
+
+            object selected = lbCodes.SelectedItem;
+            accounts.Move(oldIndex, newIndex);
+            if (!TrySave()) accounts.Move(newIndex, oldIndex);
+            lbCodes.SelectedItem = selected;
+        }
+
+        private void DragHandle_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            var handle = (FrameworkElement)sender;
+            dragAccount = (Account)handle.DataContext;
+            dragStart = e.GetPosition(this);
+            handle.CaptureMouse();
+            e.Handled = true;
+        }
+
+        private void DragHandle_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            ((FrameworkElement)sender).ReleaseMouseCapture();
+            dragAccount = null;
+            e.Handled = true;
+        }
+
+        private void DragHandle_MouseMove(object sender, MouseEventArgs e)
+        {
+            var handle = (FrameworkElement)sender;
+            if (dragAccount == null || !handle.IsMouseCaptured || e.LeftButton != MouseButtonState.Pressed) return;
+            if (Math.Abs(e.GetPosition(this).Y - dragStart.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+
+            handle.ReleaseMouseCapture();
+            Account acc = dragAccount;
+            dropIndex = -1;
+            try
+            {
+                // Only a marker is dragged, so account data can never be dropped into another program.
+                DragDrop.DoDragDrop(lbCodes, new DataObject(DragFormat, "reorder"), DragDropEffects.Move);
+            }
+            finally
+            {
+                dragAccount = null;
+                dropLine.Visibility = Visibility.Collapsed;
+            }
+
+            if (dropIndex >= 0)
+            {
+                // Removing the row first shifts every later position up by one.
+                MoveAccount(acc, dropIndex > accounts.IndexOf(acc) ? dropIndex - 1 : dropIndex);
+            }
+        }
+
+        private void lbCodes_DragOver(object sender, DragEventArgs e)
+        {
+            e.Handled = true;
+            if (dragAccount == null || !e.Data.GetDataPresent(DragFormat))
+            {
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+            e.Effects = DragDropEffects.Move;
+
+            double y = e.GetPosition(lbCodes).Y;
+            if (y < 20) ScrollAccounts(-8);
+            else if (y > lbCodes.ActualHeight - 20) ScrollAccounts(8);
+
+            double lineY;
+            GetDropIndex(y, out lineY);
+            dropLine.Margin = new Thickness(2, Math.Max(0, Math.Min(lineY - 1, lbCodes.ActualHeight - 2)), 2, 0);
+            dropLine.Visibility = Visibility.Visible;
+        }
+
+        private void lbCodes_DragLeave(object sender, DragEventArgs e)
+        {
+            dropLine.Visibility = Visibility.Collapsed;
+        }
+
+        private void lbCodes_Drop(object sender, DragEventArgs e)
+        {
+            e.Handled = true;
+            if (dragAccount == null || !e.Data.GetDataPresent(DragFormat)) return;
+            double lineY;
+            dropIndex = GetDropIndex(e.GetPosition(lbCodes).Y, out lineY);
+        }
+
+        // Returns the position to insert before, and where to draw the line that marks it.
+        private int GetDropIndex(double y, out double lineY)
+        {
+            int index = -1;
+            lineY = 0;
+            for (int i = 0; i < accounts.Count; i++)
+            {
+                // Rows scrolled far out of view have no container.
+                var row = lbCodes.ItemContainerGenerator.ContainerFromIndex(i) as ListBoxItem;
+                if (row == null) continue;
+
+                double top = row.TranslatePoint(new Point(0, 0), lbCodes).Y;
+                if (y < top + row.ActualHeight / 2)
+                {
+                    lineY = top;
+                    return i;
+                }
+                index = i + 1;
+                lineY = top + row.ActualHeight;
+            }
+            return index;
+        }
+
+        private void ScrollAccounts(double offset)
+        {
+            DependencyObject d = lbCodes;
+            while (d != null && !(d is ScrollViewer))
+                d = VisualTreeHelper.GetChildrenCount(d) > 0 ? VisualTreeHelper.GetChild(d, 0) : null;
+            var viewer = d as ScrollViewer;
+            viewer?.ScrollToVerticalOffset(viewer.VerticalOffset + offset);
         }
 
         private void QR_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
-            int i = (int)((System.Windows.Controls.Image)sender).Tag;
-
-            string Uri = GetUri(accounts[i]);
+            string Uri = GetUri((Account)((FrameworkElement)sender).DataContext);
             txtUri.Text = Uri;
 
             QRCodeGenerator qrGenerator = new QRCodeGenerator();
@@ -432,9 +731,8 @@ namespace AuthWin
                 imgQR.Source = bi;
             }
 
-            lbCodes.Visibility = Visibility.Collapsed;
+            pnlAccounts.Visibility = Visibility.Collapsed;
             grdQR.Visibility = Visibility.Visible;
-            lblCopy.Visibility = Visibility.Hidden;
             pnlBottom.Visibility = Visibility.Hidden;
 
             e.Handled = true;
@@ -442,24 +740,23 @@ namespace AuthWin
 
         private void Edit_MouseLeftButtonUp(object sender, MouseButtonEventArgs e) {
             e.Handled = true;
-            int i = (int)((Image)sender).Tag;
-            EditIndex = i;
+            editAccount = (Account)((FrameworkElement)sender).DataContext;
 
-            lbCodes.Visibility = Visibility.Collapsed;
+            pnlAccounts.Visibility = Visibility.Collapsed;
             pnlBottom.Visibility = Visibility.Collapsed;
             grdAdd.Visibility = Visibility.Visible;
             grdAddButtons.Visibility = Visibility.Hidden;
 
             EditMode = true;
 
-            txtName.Text = accounts[i].Name;
-            txtIssuer.Text = accounts[i].Issuer;
-            txtSecret.Text = accounts[i].Secret;
+            txtName.Text = editAccount.Name;
+            txtIssuer.Text = editAccount.Issuer;
+            txtSecret.Text = editAccount.Secret;
             secretCopiedTimer.Stop();
-            txtSecret.Background = null;
-            txtDuration.Text = accounts[i].Duration.ToString();
-            txtLength.Text = accounts[i].Length.ToString();
-            cmbAlgo.SelectedIndex = (int)accounts[i].HashAlgo;
+            ClearEntryErrors();
+            txtDuration.Text = editAccount.Duration.ToString();
+            txtLength.Text = editAccount.Length.ToString();
+            cmbAlgo.SelectedIndex = (int)editAccount.HashAlgo;
 
             txtSecret.IsEnabled = false;
             btnCopySecret.Visibility = Visibility.Visible;
@@ -488,19 +785,15 @@ namespace AuthWin
 
         private void Delete_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
-            int i = (int)((Image)sender).Tag;
-            string Name = accounts[i].Issuer + " " + accounts[i].Name;
+            e.Handled = true;
+            var acc = (Account)((FrameworkElement)sender).DataContext;
+            string Name = acc.Issuer + " " + acc.Name;
             if (MessageBox.Show(String.Format("Are you sure you want to delete {0}?", Name), "AuthWin", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
             {
-                accounts.RemoveAt(i);
+                int index = accounts.IndexOf(acc);
+                accounts.RemoveAt(index);
+                if (!TrySave()) accounts.Insert(index, acc);
             }
-            for (int n = 0; n < accounts.Count; n++)
-            {
-                accounts[n].Id = n;
-            }
-            lbCodes.Items.Refresh();
-            WriteJson();
-            e.Handled = true;
         }
 
         private void Image_MouseEnter(object sender, MouseEventArgs e)
@@ -516,8 +809,7 @@ namespace AuthWin
         private void btnCloseQR_Click(object sender, RoutedEventArgs e)
         {
             grdQR.Visibility = Visibility.Collapsed;
-            lbCodes.Visibility = Visibility.Visible;
-            lblCopy.Visibility = Visibility.Visible;
+            pnlAccounts.Visibility = Visibility.Visible;
             pnlBottom.Visibility = Visibility.Visible;
             btnCopyUri.Content = "Copy";
         }
@@ -548,102 +840,168 @@ namespace AuthWin
         {
             OpenFileDialog ofd = new OpenFileDialog();
             ofd.Filter = "Images|*.bmp;*.jpg;*.jpeg;*.png;*.tif;*.tiff;*.gif";
-            if (ofd.ShowDialog() == true)
+            if (ofd.ShowDialog() == true) ImportQrImage(ofd.FileName);
+        }
+
+        private void ImportQrImage(string fileName)
+        {
+            string text;
+            try
             {
-                IBarcodeReader reader = new BarcodeReader();
-                var barcodeBitmap = (System.Drawing.Bitmap)System.Drawing.Image.FromFile(ofd.FileName);
-                var result = reader.Decode(barcodeBitmap);
-                if (result != null)
+                using (var bitmap = new System.Drawing.Bitmap(fileName))
                 {
-                    string Uri = result.Text;
-                    if (Uri.StartsWith("otpauth://totp/"))
-                    {
-                        Account acc = new Account();
-
-                        Uri = Uri.Replace("otpauth://totp/", "");
-                        string ni = Uri.Substring(0, Uri.IndexOf("?"));
-                        ni = System.Web.HttpUtility.UrlDecode(ni);
-                        acc.Issuer = ni.Split(':')[0];
-                        acc.Name = ni.Split(':')[1];
-
-                        string qs = Uri.Substring(Uri.IndexOf("?") + 1);
-                        string[] qsparams = qs.Split('&');
-                        foreach (string qsparam in qsparams)
-                        {
-                            string[] parts = qsparam.Split('=');
-                            switch (parts[0].ToLower())
-                            {
-                                case "secret":
-                                    acc.Secret = parts[1];
-                                    break;
-                                case "digits":
-                                    acc.Length = Convert.ToInt32(parts[1]);
-                                    break;
-                                case "period":
-                                    acc.Duration = Convert.ToInt32(parts[1]);
-                                    break;
-                                case "algorithm":
-                                    acc.HashAlgo = (Account.Hash)Enum.Parse(typeof(Account.Hash), parts[1], true);
-                                    break;
-                            }
-                        }
-
-                        acc.Id = accounts.Count;
-                        GenerateCode(acc);
-                        accounts.Add(acc);
-                        WriteJson();
-
-                        lbCodes.Visibility = Visibility.Visible;
-                        pnlBottom.Visibility = Visibility.Visible;
-                        grdAdd.Visibility = Visibility.Collapsed;
-                        grdManual.Visibility = Visibility.Collapsed;
-                    }
-                    else if (Uri.StartsWith("otpauth-migration:")) {
-                        try
-                        {
-                            Uri = Uri.Replace("otpauth-migration://offline?data=", "");
-                            Uri = HttpUtility.UrlDecode(Uri);
-                            byte[] bytes = System.Convert.FromBase64String(Uri);
-                            MigrationPayload payload = new MigrationPayload();
-                            payload = MigrationPayload.Parser.ParseFrom(bytes);
-
-                            if (payload.OtpParameters.Count > 0) {
-                                for (int i = 0; i < payload.OtpParameters.Count; i++)
-                                {
-                                    Account acc = new Account();
-                                    acc.Name = payload.OtpParameters[i].Name;
-                                    acc.Issuer = payload.OtpParameters[i].Issuer;
-                                    acc.Secret = Base32.ToBase32String(payload.OtpParameters[i].Secret.ToByteArray());
-                                    if (payload.OtpParameters[i].Digits == 2) acc.Length = 8;
-
-                                    acc.Id = accounts.Count;
-                                    GenerateCode(acc);
-                                    accounts.Add(acc);
-                                }
-                                WriteJson();
-                            }
-                        }
-                        catch {
-                            MessageBox.Show("Error reading Google Authenticator code", "AuthWin", MessageBoxButton.OK, MessageBoxImage.Exclamation);
-                        }
-                        finally {
-                            lbCodes.Visibility = Visibility.Visible;
-                            pnlBottom.Visibility = Visibility.Visible;
-                            grdAdd.Visibility = Visibility.Collapsed;
-                            grdManual.Visibility = Visibility.Collapsed;
-                        }
-                    }
-                    else
-                    {
-                        MessageBox.Show("Not a valid QR code", "AuthWin", MessageBoxButton.OK, MessageBoxImage.Exclamation);
-                    }
+                    text = new BarcodeReader().Decode(bitmap)?.Text;
                 }
-                else
+            }
+            catch (Exception)
+            {
+                MessageBox.Show("Could not open this image. The file may be damaged or not an image.", "AuthWin",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            if (text == null)
+            {
+                MessageBox.Show("Cannot read the QR code!", "AuthWin", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            var found = new List<Account>();
+            var skipped = new List<string>();
+            if (text.StartsWith("otpauth://totp/"))
+            {
+                try
                 {
-                    MessageBox.Show("Cannot read the QR code!", "AuthWin", MessageBoxButton.OK, MessageBoxImage.Error);
+                    Account acc = ParseOtpAuthUri(text);
+                    GenerateCode(acc);
+                    found.Add(acc);
+                }
+                catch (Exception)
+                {
+                    MessageBox.Show("This QR code does not contain valid account details.", "AuthWin",
+                        MessageBoxButton.OK, MessageBoxImage.Exclamation);
+                    return;
+                }
+            }
+            else if (text.StartsWith("otpauth-migration:"))
+            {
+                try
+                {
+                    found = ParseGoogleExport(text, skipped);
+                }
+                catch (Exception)
+                {
+                    MessageBox.Show("Error reading Google Authenticator code", "AuthWin", MessageBoxButton.OK, MessageBoxImage.Exclamation);
+                    return;
+                }
+            }
+            else
+            {
+                MessageBox.Show("Not a valid QR code", "AuthWin", MessageBoxButton.OK, MessageBoxImage.Exclamation);
+                return;
+            }
+
+            if (found.Count > 0 && !AddAndSave(found)) return;
+
+            if (skipped.Count > 0)
+            {
+                MessageBox.Show(string.Format("{0} imported. These accounts were skipped because AuthWin does not support them:\n\n{1}",
+                    found.Count, string.Join("\n", skipped)), "AuthWin", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+
+            pnlAccounts.Visibility = Visibility.Visible;
+            pnlBottom.Visibility = Visibility.Visible;
+            grdAdd.Visibility = Visibility.Collapsed;
+            grdManual.Visibility = Visibility.Collapsed;
+        }
+
+        private static Account ParseOtpAuthUri(string uri)
+        {
+            Account acc = new Account();
+            string issuer = "";
+
+            uri = uri.Substring("otpauth://totp/".Length);
+            int query = uri.IndexOf('?');
+            if (query < 0) throw new System.FormatException("The QR code has no account details.");
+
+            foreach (string param in uri.Substring(query + 1).Split('&'))
+            {
+                string[] parts = param.Split('=');
+                if (parts.Length < 2) continue;
+                string value = HttpUtility.UrlDecode(parts[1]);
+                switch (parts[0].ToLowerInvariant())
+                {
+                    case "secret":
+                        acc.Secret = value;
+                        break;
+                    case "issuer":
+                        issuer = value;
+                        break;
+                    case "digits":
+                        acc.Length = Convert.ToInt32(value);
+                        break;
+                    case "period":
+                        acc.Duration = Convert.ToInt32(value);
+                        break;
+                    case "algorithm":
+                        acc.HashAlgo = (Account.Hash)Enum.Parse(typeof(Account.Hash), value, true);
+                        break;
                 }
             }
 
+            string[] label = HttpUtility.UrlDecode(uri.Substring(0, query)).Split(':');
+            if (label.Length > 1)
+            {
+                acc.Issuer = label[0];
+                acc.Name = label[1];
+            }
+            else
+            {
+                acc.Issuer = issuer;
+                acc.Name = label[0];
+            }
+            return acc;
+        }
+
+        // Adds a description of each account that cannot be imported to skipped.
+        private static List<Account> ParseGoogleExport(string uri, List<string> skipped)
+        {
+            string data = HttpUtility.UrlDecode(uri.Replace("otpauth-migration://offline?data=", ""));
+            MigrationPayload payload = MigrationPayload.Parser.ParseFrom(Convert.FromBase64String(data));
+
+            var found = new List<Account>();
+            foreach (var item in payload.OtpParameters)
+            {
+                var acc = new Account { Name = item.Name, Issuer = item.Issuer };
+                string problem = null;
+
+                if (item.Type == MigrationPayload.Types.OtpType.OtpHotp) problem = "counter-based";
+                else if (item.Secret.Length == 0) problem = "no secret";
+                else acc.Secret = Base32.ToBase32String(item.Secret.ToByteArray());
+
+                // Google's values: 0 = not set, 1 = SHA1, 2 = SHA256, 3 = SHA512, 4 = MD5.
+                switch ((int)item.Algorithm)
+                {
+                    case 0:
+                    case 1: acc.HashAlgo = Account.Hash.SHA1; break;
+                    case 2: acc.HashAlgo = Account.Hash.SHA256; break;
+                    case 3: acc.HashAlgo = Account.Hash.SHA512; break;
+                    default: problem = problem ?? "unsupported algorithm"; break;
+                }
+
+                // Google's values: 0 = not set, 1 = six digits, 2 = eight digits.
+                switch (item.Digits)
+                {
+                    case 0:
+                    case 1: acc.Length = 6; break;
+                    case 2: acc.Length = 8; break;
+                    default: problem = problem ?? "unsupported code length"; break;
+                }
+
+                if (problem == null) found.Add(acc);
+                else skipped.Add((item.Name + " " + item.Issuer).Trim() + " (" + problem + ")");
+            }
+            return found;
         }
 
         private void btnExport_Click(object sender, RoutedEventArgs e)
@@ -692,17 +1050,21 @@ namespace AuthWin
                     txtName.Background = Brushes.LightCoral;
                     return;
                 }
-                else
+                txtName.Background = null;
+
+                string oldName = editAccount.Name;
+                string oldIssuer = editAccount.Issuer;
+                editAccount.Name = txtName.Text.Trim();
+                editAccount.Issuer = txtIssuer.Text.Trim();
+                if (!TrySave())
                 {
-                    accounts[EditIndex].Name = txtName.Text.Trim();
-                    txtName.Background = null;
+                    editAccount.Name = oldName;
+                    editAccount.Issuer = oldIssuer;
+                    return;
                 }
-
-                accounts[EditIndex].Issuer = txtIssuer.Text.Trim();
                 lbCodes.Items.Refresh();
-                WriteJson();
 
-                lbCodes.Visibility = Visibility.Visible;
+                pnlAccounts.Visibility = Visibility.Visible;
                 pnlBottom.Visibility = Visibility.Visible;
                 grdAdd.Visibility = Visibility.Collapsed;
                 grdManual.Visibility = Visibility.Collapsed;
@@ -771,7 +1133,6 @@ namespace AuthWin
                     if (imported == null) throw new InvalidDataException("The imported account data is invalid.");
                     for (int i = 0; i < imported.Count; i++)
                     {
-                        imported[i].Id = accounts.Count + i;
                         GenerateCode(imported[i]);
                     }
 
@@ -780,6 +1141,7 @@ namespace AuthWin
                     string mergedJson = JsonSerializer.Serialize(merged, new JsonSerializerOptions { WriteIndented = true });
                     VaultSession.Save(AccounsFile, vaultSession, mergedJson);
                     foreach (Account account in imported) accounts.Add(account);
+                    txtSearch.Clear();
                     MessageBox.Show("Accounts imported into the current vault.", "AuthWin",
                         MessageBoxButton.OK, MessageBoxImage.Information);
                 }
@@ -851,7 +1213,21 @@ namespace AuthWin
                 }
             }
         }
-        [JsonIgnore] public int Id { get; set; }
+
+        private bool _copied;
+        [JsonIgnore]
+        public bool Copied
+        {
+            get => _copied;
+            set
+            {
+                if (_copied != value)
+                {
+                    _copied = value;
+                    OnPropertyChanged(nameof(Copied));
+                }
+            }
+        }
 
         public enum Hash
         {
