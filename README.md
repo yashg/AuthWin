@@ -4,7 +4,7 @@ Desktop Based Two-Factor Authentication TOTP Generator
 
 ## License
 
-Copyright (c) 2024-2026 Uconomix
+Copyright (c) 2024-2026 Yash Gadhiya
 
 AuthWin is free software, released under the [GNU General Public License, version 3](LICENSE). You can use, change and share it, but if you distribute a modified version it must be under the same license with its source code available. It comes with no warranty.
 

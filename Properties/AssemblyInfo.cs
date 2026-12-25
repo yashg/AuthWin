@@ -12,7 +12,7 @@ using System.Windows;
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("")]
 [assembly: AssemblyProduct("AuthWin")]
-[assembly: AssemblyCopyright("© Uconomix")]
+[assembly: AssemblyCopyright("Yash Gadhiya")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 
